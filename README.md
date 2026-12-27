@@ -1,6 +1,6 @@
 # 🎵 Play.listed — YouTube Playlist Downloader
 
-![Version](https://img.shields.io/badge/version-2.0.0-blue?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.1.0-blue?style=for-the-badge)
 ![Status](https://img.shields.io/badge/status-stable-brightgreen?style=for-the-badge)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)
@@ -15,7 +15,7 @@
 - **Mass Download:** Paste a single link and instantly download the entire playlist.
 - **Format Selector:** Total flexibility—easily choose between **Audio (MP3)** for music or **Video (MP4)** for clips directly from the UI.
 - **High Performance:** Built on a **Multithreading** architecture, ensuring the interface remains responsive even during heavy processing tasks.
-- **Auto-Conversion:** Integrated media engine (powered by _FFmpeg_ and _MoviePy_) that processes video streams and converts them to high-quality audio automatically.
+- **Auto-Conversion:** Integrated media engine (powered by _FFmpeg_) that converts the audio track to MP3 automatically.
 - **Modern Design:** Clean, minimalist "Dark Mode" GUI built with the `CustomTkinter` framework.
 
 ---
@@ -28,7 +28,7 @@ Because this application is developed independently ("Indie Software") and does 
 
 This is standard behavior for applications packaged with **PyInstaller**, as the structure of the generated `.exe` file (which bundles the Python interpreter and libraries) can resemble that of unauthorized programs.
 
-**Antivirus Scan Result:**
+**Antivirus Scan Result (v2.0.0):**
 ✅ **[View VirusTotal Report Here](https://www.virustotal.com/gui/file/efc400ec7a4604e20470d92adbc18764d569f9944032240634d2346f4616b834/detection)**
 _(File verified. Confirmed "Clean" by industry leaders: Microsoft, BitDefender, Kaspersky, Avast, Eset, etc.)_
 
@@ -75,7 +75,8 @@ python main.py
 **4. (Optional) Build your own .exe To repackage the application yourself:**
 
 ```bash
-pyinstaller --noconsole --onefile --collect-all customtkinter --collect-all moviepy --collect-all pytubefix --copy-metadata imageio --name Playlisted main.py
+pip install pyinstaller
+pyinstaller Playlisted.spec
 ```
 
 ---
@@ -93,9 +94,9 @@ Recently, I decided to bring the project up to current professional standards (v
 
 - GUI: CustomTkinter (Modern UI wrapper)
 
-- API Wrapper: Pytubefix
+- YouTube Engine: yt-dlp (with Deno as JavaScript runtime)
 
-- Media Processing: MoviePy, FFmpeg
+- Media Processing: FFmpeg
 
 - Deployment: PyInstaller
 

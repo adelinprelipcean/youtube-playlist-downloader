@@ -3,8 +3,31 @@ import sys
 import time
 import threading
 import customtkinter
-from pytubefix import Playlist, YouTube
-from moviepy import VideoFileClip
+import yt_dlp
+from yt_dlp.utils import DownloadCancelled
+
+# ----------------------- PATHS -----------------------
+
+IS_FROZEN = getattr(sys, 'frozen', False)
+
+if IS_FROZEN:
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+SONGS_DIR = os.path.join(BASE_DIR, "Songs")
+ERROR_LOG = os.path.join(SONGS_DIR, "errors.log")
+
+
+def find_tools():
+    """Returns the paths of ffmpeg and deno (bundled inside the .exe, or installed by pip)."""
+    if IS_FROZEN:
+        return os.path.join(sys._MEIPASS, "ffmpeg.exe"), os.path.join(sys._MEIPASS, "deno.exe")
+
+    import deno
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe(), deno.find_deno_bin()
+
 
 # ----------------------- CONTROL FLAGS -----------------------
 is_paused = False
@@ -12,6 +35,22 @@ is_stopped = False
 
 
 # ----------------------- FUNCTIONALITY -----------------------
+
+class QuietLogger:
+    """The .exe has no console, so yt-dlp must not print anything."""
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
 
 def download():
     global is_paused, is_stopped
@@ -40,94 +79,123 @@ def download():
     stop_button.place(relx=0.78, rely=0.88, anchor="center")
     resume_button.place_forget()
 
-    threading.Thread(target=download_playlist, args=(playlist_link, selected_mode)).start()
+    threading.Thread(target=download_playlist, args=(playlist_link, selected_mode), daemon=True).start()
+
+
+def wait_if_paused():
+    """Blocks while paused and cancels the download if Stop was pressed."""
+    if is_paused and not is_stopped:
+        safe_output("Paused…")
+    while is_paused and not is_stopped:
+        time.sleep(0.2)
+    if is_stopped:
+        raise DownloadCancelled()
+
+
+def base_options():
+    ffmpeg_path, deno_path = find_tools()
+    return {
+        "logger": QuietLogger(),
+        "noprogress": True,
+        "ffmpeg_location": ffmpeg_path,
+        # YouTube needs a JavaScript runtime to hand out working download links
+        "js_runtimes": {"deno": {"path": deno_path}},
+    }
+
+
+def format_options(target_format):
+    if target_format == "mp3":
+        return {
+            "format": "bestaudio/best",
+            "final_ext": "mp3",
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }],
+        }
+    return {
+        # H.264 + AAC first, because it plays everywhere
+        "format": "bv*[vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        "merge_output_format": "mp4",
+        "final_ext": "mp4",
+        "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}],
+    }
+
+
+def clean_error(error):
+    return str(error).replace("ERROR: ", "").strip().split("\n")[0]
 
 
 def download_playlist(playlist_link, mode):
-    global is_paused, is_stopped
-
     target_format = "mp3" if "MP3" in mode else "mp4"
 
     try:
-        playlist = Playlist(playlist_link)
-        # If MP3, we have 2 steps (download + convert). If MP4, just 1.
-        steps_per_video = 2 if target_format == "mp3" else 1
-        total_steps = len(playlist.video_urls) * steps_per_video
-        step = 0
-    except Exception:
-        safe_output("Error: Invalid playlist link", is_error=True)
-        reset_ui_after_stop()
-        return
+        os.makedirs(SONGS_DIR, exist_ok=True)
+        options = base_options()
+        safe_output("Reading playlist...")
 
-    # 1. DOWNLOAD PHASE (Always downloads MP4 first)
-    for link in playlist:
+        with yt_dlp.YoutubeDL({**options, "extract_flat": "in_playlist"}) as ydl:
+            info = ydl.extract_info(playlist_link, download=False)
 
-        if is_stopped:
-            reset_ui_after_stop()
-            return
-
-        while is_paused:
-            safe_output("Paused…")
-            time.sleep(0.5)
-
-        try:
-            yt = YouTube(link)
-            stream = yt.streams.filter(mime_type="video/mp4", progressive=False).first()
-            if not stream:
-                stream = yt.streams.filter(file_extension='mp4').first()
-            
-            name = yt.title
-            stream.download("./Songs")
-
-            safe_output(f"{name[:25]}... downloaded (Video)")
-
-            step += 1
-            update_progress(step / total_steps)
-
-        except Exception as e:
-            safe_output(f"Error downloading: {str(e)[:20]}", is_error=True)
-
-    # 2. DECISION PHASE
-    if target_format == "mp4":
-        safe_output("Ready ✓ All videos downloaded!")
+        # A link to a single video has no "entries"
+        videos = [v for v in info.get("entries", [info]) if v]
+        if not videos:
+            raise ValueError("playlist is empty or private")
+    except Exception as e:
+        safe_output(f"Error: {clean_error(e)[:55]}", is_error=True)
         finish_ui()
         return
 
-    # 3. CONVERSION PHASE (Only if MP3 was selected)
-    for file in os.listdir("./Songs"):
+    total = len(videos)
+    failed = []
+    used_titles = set()
 
-        if is_stopped:
+    for index, video in enumerate(videos):
+        title = video.get("title") or video["id"]
+
+        # Two different videos can share a title: keep both files
+        name_template = "%(title).150B.%(ext)s"
+        if title in used_titles:
+            name_template = "%(title).150B [%(id)s].%(ext)s"
+        used_titles.add(title)
+
+        def on_progress(d, index=index, title=title):
+            wait_if_paused()
+            if d["status"] == "downloading":
+                size = d.get("total_bytes") or d.get("total_bytes_estimate")
+                if size:
+                    update_progress((index + min(d["downloaded_bytes"] / size, 1)) / total)
+                safe_output(f"[{index + 1}/{total}] {title[:40]}")
+            elif d["status"] == "finished":
+                safe_output(f"[{index + 1}/{total}] Converting {title[:32]}")
+
+        try:
+            wait_if_paused()
+            safe_output(f"[{index + 1}/{total}] {title[:40]}")
+            video_options = {
+                **options,
+                **format_options(target_format),
+                "outtmpl": os.path.join(SONGS_DIR.replace("%", "%%"), name_template),
+                "progress_hooks": [on_progress],
+                "noplaylist": True,
+            }
+            with yt_dlp.YoutubeDL(video_options) as ydl:
+                ydl.download([f"https://www.youtube.com/watch?v={video['id']}"])
+        except DownloadCancelled:
             reset_ui_after_stop()
             return
+        except Exception as e:
+            failed.append(f"{title} ({video['id']}): {clean_error(e)}")
 
-        while is_paused:
-            safe_output("Paused…")
-            time.sleep(0.5)
+        update_progress((index + 1) / total)
 
-        if file.endswith(".mp4"):
-            try:
-                full_path_mp4 = os.path.join("./Songs", file)
-                full_path_mp3 = os.path.join("./Songs", file[:-4] + ".mp3")
-
-                video_clip = VideoFileClip(full_path_mp4)
-                audio_clip = video_clip.audio
-                
-                audio_clip.write_audiofile(full_path_mp3, logger=None)
-                
-                audio_clip.close()
-                video_clip.close()
-
-                safe_output(f"{file[:25]}... converted to MP3")
-                
-                os.remove(full_path_mp4)
-
-                step += 1
-                update_progress(step / total_steps)
-            
-            except Exception as e:
-                safe_output(f"Conversion Error: {str(e)[:15]}", is_error=True)
-
-    safe_output("Ready ✓ All songs downloaded!")
+    if failed:
+        with open(ERROR_LOG, "w", encoding="utf-8") as log:
+            log.write("\n".join(failed) + "\n")
+        safe_output(f"{total - len(failed)}/{total} downloaded. See Songs/errors.log", is_error=True)
+    else:
+        safe_output(f"Ready ✓ {total}/{total} downloaded!")
     finish_ui()
 
 
@@ -145,7 +213,7 @@ def _restore_buttons():
     pause_button.place_forget()
     resume_button.place_forget()
     stop_button.place_forget()
-    download_button.place(relx=0.5, rely=0.75, anchor="center")
+    download_button.place(relx=0.5, rely=0.78, anchor="center")
 
 
 def safe_output(message, is_error=False):
@@ -178,19 +246,6 @@ def stop_download():
     global is_stopped
     is_stopped = True
     safe_output("Stopping…")
-
-
-# ----------------------- SETUP -----------------------
-
-if getattr(sys, 'frozen', False):
-    BASE_DIR = os.path.dirname(sys.executable)
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-SONGS_DIR = os.path.join(BASE_DIR, "Songs")
-
-if not os.path.exists(SONGS_DIR):
-    os.makedirs(SONGS_DIR)
 
 
 # ----------------------- UI CONFIGURATION -----------------------
