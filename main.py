@@ -1,4 +1,5 @@
 import os
+import random
 import sys
 import time
 import threading
@@ -17,10 +18,13 @@ else:
 
 SONGS_DIR = os.path.join(BASE_DIR, "Songs")
 ERROR_LOG = os.path.join(SONGS_DIR, "errors.log")
-COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
 
-# Pause between videos, YouTube blocks clients that download too fast
-SECONDS_BETWEEN_VIDEOS = 3
+# YouTube blocks clients that download too fast: random pause between videos (seconds)
+MIN_WAIT = 8
+MAX_WAIT = 15
+
+# If YouTube blocks us anyway, wait this long before each new try (seconds)
+BLOCK_WAITS = (120, 300)
 
 
 def find_tools():
@@ -69,11 +73,6 @@ def download():
         status_message.configure(text="Error: Select a download format (MP3 or MP4)!", text_color="#FF3B3B")
         return
 
-    login = login_var.get()
-    if login == "cookies.txt" and not os.path.isfile(COOKIES_FILE):
-        status_message.configure(text="Error: Put cookies.txt next to the app first!", text_color="#FF3B3B")
-        return
-
     status_message.configure(text_color="#e6e6e6")
     is_paused = False
     is_stopped = False
@@ -88,7 +87,7 @@ def download():
     stop_button.place(relx=0.78, rely=0.88, anchor="center")
     resume_button.place_forget()
 
-    threading.Thread(target=download_playlist, args=(playlist_link, selected_mode, login), daemon=True).start()
+    threading.Thread(target=download_playlist, args=(playlist_link, selected_mode), daemon=True).start()
 
 
 def wait_if_paused():
@@ -101,25 +100,18 @@ def wait_if_paused():
         raise DownloadCancelled()
 
 
-def wait_between_videos():
-    for _ in range(SECONDS_BETWEEN_VIDEOS * 5):
-        wait_if_paused()
-        time.sleep(0.2)
+def countdown(seconds, message):
+    """Shows a countdown in the status bar. Pause and Stop work during it."""
+    for left in range(seconds, 0, -1):
+        for _ in range(5):
+            wait_if_paused()
+            safe_output(f"{message} {left // 60}:{left % 60:02d}")
+            time.sleep(0.2)
 
 
-def login_options(login):
-    """YouTube often refuses anonymous downloads, so we can use the user's own YouTube session."""
-    if login == "Firefox":
-        return {"cookiesfrombrowser": ("firefox",)}
-    if login == "cookies.txt":
-        return {"cookiefile": COOKIES_FILE}
-    return {}
-
-
-def base_options(login):
+def base_options():
     ffmpeg_path, deno_path = find_tools()
     return {
-        **login_options(login),
         "logger": QuietLogger(),
         "noprogress": True,
         "ffmpeg_location": ffmpeg_path,
@@ -156,14 +148,23 @@ def is_bot_check(error):
     return "not a bot" in str(error)
 
 
-def short_error(error, login):
+def with_retries(action):
+    """Runs action, and if YouTube blocks us, waits and tries again."""
+    for wait in BLOCK_WAITS:
+        try:
+            return action()
+        except Exception as e:
+            if not is_bot_check(e):
+                raise
+        countdown(wait, "YouTube is limiting us, retrying in")
+        safe_output("Trying again...")
+    return action()
+
+
+def short_error(error):
     """Error text that fits in the status bar. The full one goes in errors.log."""
     if is_bot_check(error):
-        if login == "No login":
-            return "YouTube wants a login: pick Firefox or cookies.txt"
-        return "YouTube refused the login. See Songs/errors.log"
-    if "firefox cookies database" in str(error):
-        return "Error: Firefox is not installed or was never opened"
+        return "YouTube blocked your connection. Try again later."
     return f"Error: {clean_error(error)[:55]}"
 
 
@@ -176,73 +177,91 @@ def write_error_log(lines):
 
 
 BOT_CHECK_HELP = (
-    "\nYouTube blocked the download (bot check). What to do:\n"
-    "1. Sign in on youtube.com in Firefox and play a video there.\n"
-    "2. Select Firefox at 'YouTube login' in the app and try again.\n"
-    "3. If it still fails, turn off any VPN and try again later."
+    "\nYouTube temporarily blocked this internet connection (bot check).\n"
+    "Turn off any VPN and try again in a few hours. Videos that are already\n"
+    "in the Songs folder are skipped, so the download continues where it stopped."
 )
 
 
-def download_playlist(playlist_link, mode, login):
+def download_playlist(playlist_link, mode):
     target_format = "mp3" if "MP3" in mode else "mp4"
+    current = {"index": 0, "total": 1, "title": ""}
+
+    def on_progress(d):
+        wait_if_paused()
+        position = f"[{current['index'] + 1}/{current['total']}]"
+        if d["status"] == "downloading":
+            size = d.get("total_bytes") or d.get("total_bytes_estimate")
+            if size:
+                done = min(d["downloaded_bytes"] / size, 1)
+                update_progress((current["index"] + done) / current["total"])
+            safe_output(f"{position} {current['title'][:40]}")
+        elif d["status"] == "finished":
+            safe_output(f"{position} Converting {current['title'][:32]}")
 
     try:
         os.makedirs(SONGS_DIR, exist_ok=True)
         if os.path.exists(ERROR_LOG):
             os.remove(ERROR_LOG)
-        options = base_options(login)
         safe_output("Reading playlist...")
 
-        with yt_dlp.YoutubeDL({**options, "extract_flat": "in_playlist"}) as ydl:
-            info = ydl.extract_info(playlist_link, download=False)
+        # One session for the whole playlist, so YouTube gets fewer requests
+        ydl = yt_dlp.YoutubeDL({
+            **base_options(),
+            **format_options(target_format),
+            "extract_flat": "in_playlist",
+            "progress_hooks": [on_progress],
+        })
+        info = with_retries(lambda: ydl.extract_info(playlist_link, download=False))
 
         # A link to a single video has no "entries"
         videos = [v for v in info.get("entries", [info]) if v]
         if not videos:
             raise ValueError("playlist is empty or private")
+    except DownloadCancelled:
+        reset_ui_after_stop()
+        return
     except Exception as e:
         write_error_log([clean_error(e)] + ([BOT_CHECK_HELP] if is_bot_check(e) else []))
-        safe_output(short_error(e, login), is_error=True)
+        safe_output(short_error(e), is_error=True)
         finish_ui()
         return
 
+    with ydl:
+        download_videos(ydl, videos, target_format, current)
+
+
+def download_videos(ydl, videos, target_format, current):
     total = len(videos)
+    current["total"] = total
     failed = []
     used_titles = set()
+    must_wait = False
 
     for index, video in enumerate(videos):
         title = video.get("title") or video["id"]
+        current.update(index=index, title=title)
 
         # Two different videos can share a title: keep both files
         name_template = "%(title).150B.%(ext)s"
         if title in used_titles:
             name_template = "%(title).150B [%(id)s].%(ext)s"
         used_titles.add(title)
-
-        def on_progress(d, index=index, title=title):
-            wait_if_paused()
-            if d["status"] == "downloading":
-                size = d.get("total_bytes") or d.get("total_bytes_estimate")
-                if size:
-                    update_progress((index + min(d["downloaded_bytes"] / size, 1)) / total)
-                safe_output(f"[{index + 1}/{total}] {title[:40]}")
-            elif d["status"] == "finished":
-                safe_output(f"[{index + 1}/{total}] Converting {title[:32]}")
+        ydl.params["outtmpl"]["default"] = os.path.join(SONGS_DIR.replace("%", "%%"), name_template)
 
         try:
-            if index > 0:
-                wait_between_videos()
             wait_if_paused()
+            file_path = ydl.prepare_filename({"id": video["id"], "title": title, "ext": target_format})
+            if os.path.exists(file_path):
+                update_progress((index + 1) / total)
+                continue
+
+            if must_wait:
+                countdown(random.randint(MIN_WAIT, MAX_WAIT), f"[{index + 1}/{total}] Next video in")
+            must_wait = True
             safe_output(f"[{index + 1}/{total}] {title[:40]}")
-            video_options = {
-                **options,
-                **format_options(target_format),
-                "outtmpl": os.path.join(SONGS_DIR.replace("%", "%%"), name_template),
-                "progress_hooks": [on_progress],
-                "noplaylist": True,
-            }
-            with yt_dlp.YoutubeDL(video_options) as ydl:
-                ydl.download([f"https://www.youtube.com/watch?v={video['id']}"])
+            url = f"https://www.youtube.com/watch?v={video['id']}"
+            with_retries(lambda: ydl.download([url]))
         except DownloadCancelled:
             reset_ui_after_stop()
             return
@@ -251,7 +270,7 @@ def download_playlist(playlist_link, mode, login):
             if is_bot_check(e):
                 # The rest would fail too, and more requests only make the block last longer
                 write_error_log(failed + [BOT_CHECK_HELP])
-                safe_output(short_error(e, login), is_error=True)
+                safe_output(short_error(e), is_error=True)
                 finish_ui()
                 return
 
@@ -404,32 +423,7 @@ format_switch = customtkinter.CTkSegmentedButton(
     unselected_hover_color="#444444",
     font=("Segoe UI Semibold", 14)
 )
-format_switch.place(relx=0.5, rely=0.41, anchor="center")
-
-# YouTube login
-login_label = customtkinter.CTkLabel(
-    card,
-    text="YouTube login:",
-    font=("Segoe UI", 14),
-    text_color="#bbbbbb"
-)
-login_label.place(relx=0.24, rely=0.52, anchor="center")
-
-login_var = customtkinter.StringVar(value="No login")
-
-login_switch = customtkinter.CTkSegmentedButton(
-    card,
-    values=["No login", "Firefox", "cookies.txt"],
-    variable=login_var,
-    height=28,
-    corner_radius=14,
-    selected_color="#555555",
-    selected_hover_color="#666666",
-    unselected_color="#333333",
-    unselected_hover_color="#444444",
-    font=("Segoe UI", 13)
-)
-login_switch.place(relx=0.60, rely=0.52, anchor="center")
+format_switch.place(relx=0.5, rely=0.48, anchor="center")
 
 # Status Message
 status_message = customtkinter.CTkLabel(
@@ -444,7 +438,7 @@ status_message = customtkinter.CTkLabel(
     anchor="w",
     padx=12
 )
-status_message.place(relx=0.5, rely=0.64, anchor="center")
+status_message.place(relx=0.5, rely=0.62, anchor="center")
 
 # Progress Bar
 progressbar = customtkinter.CTkProgressBar(
