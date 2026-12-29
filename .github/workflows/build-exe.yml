@@ -1,0 +1,32 @@
+name: Build exe
+on:
+  push:
+    branches: [ "build-exe" ]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - run: pip install -r requirements.txt pyinstaller
+    - run: pyinstaller --noconfirm Playlisted.spec
+    - name: Check that the exe starts
+      shell: pwsh
+      run: |
+        $p = Start-Process dist\Playlisted.exe -PassThru
+        Start-Sleep 25
+        if ($p.HasExited) { throw "exe closed with code $($p.ExitCode)" }
+        Get-Process Playlisted | Select-Object Id, MainWindowTitle | Format-Table
+        Get-Process Playlisted | Stop-Process -Force
+        Rename-Item dist\Playlisted.exe Playlisted_v2.1.2.exe
+        Get-FileHash dist\Playlisted_v2.1.2.exe
+        pip list | Select-String "yt-dlp|deno|pyinstaller"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Playlisted_v2.1.2
+        path: dist/Playlisted_v2.1.2.exe
+        compression-level: 0
