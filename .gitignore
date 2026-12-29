@@ -9,3 +9,7 @@ build
 __pycache__
 .pyc
 .vscode
+*.exe
+*.pyc
+Songs
+cookies.txt
