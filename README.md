@@ -1,6 +1,6 @@
 # 🎵 Play.listed — YouTube Playlist Downloader
 
-![Version](https://img.shields.io/badge/version-2.1.2-blue?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.1.3-blue?style=for-the-badge)
 ![Status](https://img.shields.io/badge/status-stable-brightgreen?style=for-the-badge)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Windows-0078D6?style=for-the-badge&logo=windows&logoColor=white)

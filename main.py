@@ -1,11 +1,20 @@
+import io
+import math
 import os
 import random
+import struct
 import sys
 import time
 import threading
+import wave
 import customtkinter
 import yt_dlp
 from yt_dlp.utils import DownloadCancelled
+
+try:
+    import winsound
+except ImportError:  # not on Windows
+    winsound = None
 
 # ----------------------- PATHS -----------------------
 
@@ -282,6 +291,35 @@ def download_videos(ydl, videos, target_format, current):
     else:
         safe_output(f"Ready ✓ {total}/{total} downloaded!")
     finish_ui()
+    play_done_sound()
+
+
+def make_chime():
+    """Builds a short three-note sound (C, E, G), so the app needs no sound file."""
+    rate = 44100
+    samples = []
+    for note, length in ((523, 0.15), (659, 0.15), (784, 0.5)):
+        count = int(rate * length)
+        for i in range(count):
+            volume = min(i / 200, 1) * (1 - i / count)
+            samples.append(int(12000 * volume * math.sin(2 * math.pi * note * i / rate)))
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as sound:
+        sound.setnchannels(1)
+        sound.setsampwidth(2)
+        sound.setframerate(rate)
+        sound.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return buffer.getvalue()
+
+
+def play_done_sound():
+    if winsound is None:
+        return
+    try:
+        winsound.PlaySound(make_chime(), winsound.SND_MEMORY)
+    except RuntimeError:
+        pass  # no audio device
 
 
 def reset_ui_after_stop():
